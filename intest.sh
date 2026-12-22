@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Linux Print Tools v2.2.1 - cập nhật 22/12/2026
+# Linux Print Tools v2.3.0 - cập nhật 22/12/2026
 # Detect USB / DNS-SD / IPP printers, display clean multi-line colored cards
 # (bold green share name, white details), exclude receipt/POS devices,
-# auto-install vendor drivers (+ hplip-gui & hp-systray for HP) on Kubuntu/Linux Mint,
-# and lock cups-browsed.
+# auto-install vendor drivers (+ hplip-gui & improved hp-systray for HP),
+# prefer direct IPP URI over dnssd://, set default queue if none exists,
+# lock cups-browsed, and turn off Avahi D-Bus when safe to hide temporary
+# printers in WPS Office / Qt / GTK print dialogs.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="2.2.1"
+VERSION="2.3.0"
 LOG_FILE="/var/log/linux-print-tools.log"
 TMP_DIR="$(mktemp -d)"
 PPD_CACHE="$TMP_DIR/ppds.txt"
-trap 'rm -rf "$TMP_DIR"' EXIT
+AVAHI_CONF="/etc/avahi/avahi-daemon.conf"
+PREV_AVAHI_DBUS="unknown"
+AVAHI_TOUCHED=0
+AVAHI_FINALIZED=0
 
 log_raw() {
   printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
@@ -29,6 +34,47 @@ warn() { msg_out "33" "WARN" "$*" >&2; }
 err()  { msg_out "31" "ERROR" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
+get_avahi_dbus() {
+  [[ -f "$AVAHI_CONF" ]] || { printf 'missing\n'; return 0; }
+  python3 - "$AVAHI_CONF" <<'PY'
+import re, sys
+txt = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+m = re.search(r'(?m)^\s*enable-dbus\s*=\s*(\S+)', txt)
+if m:
+    print(m.group(1).strip().lower())
+else:
+    print('default')
+PY
+}
+
+set_avahi_dbus() {
+  local desired="$1"
+  [[ -f "$AVAHI_CONF" ]] || return 0
+  python3 - "$AVAHI_CONF" "$desired" <<'PY'
+import re, sys
+p, val = sys.argv[1], sys.argv[2]
+txt = open(p, encoding='utf-8', errors='replace').read()
+if re.search(r'(?m)^#?\s*enable-dbus\s*=', txt):
+    txt = re.sub(r'(?m)^#?\s*enable-dbus\s*=.*$', f'enable-dbus={val}', txt)
+elif '[server]' in txt:
+    txt = txt.replace('[server]', f'[server]\nenable-dbus={val}', 1)
+else:
+    txt = f'[server]\nenable-dbus={val}\n' + txt
+open(p, 'w', encoding='utf-8').write(txt)
+PY
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [[ "$AVAHI_FINALIZED" -eq 0 && "$AVAHI_TOUCHED" -eq 1 && "$PREV_AVAHI_DBUS" == "no" ]]; then
+    set_avahi_dbus "no" >/dev/null 2>&1 || true
+    systemctl restart avahi-daemon cups >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$rc"
+}
+
 on_err() {
   local rc=$? line="${1:-?}" cmd="${2:-}"
   trap - ERR
@@ -36,6 +82,8 @@ on_err() {
   err "Xem log chi tiết: $LOG_FILE"
   exit "$rc"
 }
+
+trap cleanup EXIT
 trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
 
 if [[ $EUID -ne 0 ]]; then
@@ -92,15 +140,18 @@ install_apt_pkgs \
   avahi-daemon avahi-utils usbutils ipp-usb \
   python3 curl || die "Không thể cài các thành phần CUPS cốt lõi."
 
-# Khóa cups-browsed để chặn tự động thêm máy in rác, giữ Avahi để quét thủ công
+# Khóa cups-browsed để chặn tự động thêm máy in rác; tạm bật Avahi D-Bus chỉ để quét mạng
 systemctl stop cups-browsed >/dev/null 2>&1 || true
 systemctl disable cups-browsed >/dev/null 2>&1 || true
 systemctl mask cups-browsed >/dev/null 2>&1 || true
 if [[ -f /etc/cups/cupsd.conf ]]; then
   sed -i 's/^Browsing Yes/Browsing No/g; s/^Browsing On/Browsing Off/g' /etc/cups/cupsd.conf
 fi
-if [[ -f /etc/avahi/avahi-daemon.conf ]]; then
-  sed -i 's/^enable-dbus=no/enable-dbus=yes/g' /etc/avahi/avahi-daemon.conf
+
+PREV_AVAHI_DBUS="$(get_avahi_dbus)"
+if [[ "$PREV_AVAHI_DBUS" != "yes" && -f "$AVAHI_CONF" ]]; then
+  set_avahi_dbus "yes"
+  AVAHI_TOUCHED=1
 fi
 
 systemctl enable --now cups >/dev/null 2>&1 || true
@@ -151,6 +202,7 @@ start_hp_systray() {
     return 0
   fi
   if ! command -v hp-systray >/dev/null 2>&1; then
+    warn "Chưa có lệnh hp-systray (kiểm tra lại gói hplip-gui)."
     return 0
   fi
   if pgrep -u "$target_user" -f '[h]p-systray' >/dev/null 2>&1; then
@@ -158,46 +210,67 @@ start_hp_systray() {
     return 0
   fi
 
-  local uid runtime_dir target_home bus_addr
+  local uid target_group runtime_dir target_home bus_addr tray_log
   uid="$(id -u "$target_user")"
+  target_group="$(id -gn "$target_user")"
   runtime_dir="/run/user/$uid"
   target_home="$(getent passwd "$target_user" | cut -d: -f6)"
   bus_addr="unix:path=$runtime_dir/bus"
+  tray_log="$target_home/.hplip-systray.log"
+
   if [[ ! -S "$runtime_dir/bus" ]]; then
     warn "Không thấy phiên desktop của $target_user; biểu tượng HP sẽ tự bật ở lần đăng nhập tới."
     return 0
   fi
 
-  local disp="${DISPLAY:-}" xauth="${XAUTHORITY:-}" wdisp="${WAYLAND_DISPLAY:-}"
-  local gui_pid env_dump
+  local disp="" xauth="" wdisp="" desk="" stype="" gui_pid env_dump
   gui_pid="$(pgrep -u "$target_user" -o -x 'plasmashell|cinnamon|gnome-shell|xfce4-panel|mate-panel' 2>/dev/null || true)"
   if [[ -n "$gui_pid" && -r "/proc/$gui_pid/environ" ]]; then
     env_dump="$(tr '\0' '\n' < "/proc/$gui_pid/environ" 2>/dev/null || true)"
-    if [[ -z "$disp" ]]; then
-      disp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="DISPLAY"{print substr($0,9); exit}' || true)"
-    fi
-    if [[ -z "$wdisp" ]]; then
-      wdisp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="WAYLAND_DISPLAY"{print substr($0,17); exit}' || true)"
-    fi
-    if [[ -z "$xauth" ]]; then
-      xauth="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XAUTHORITY"{print substr($0,12); exit}' || true)"
-    fi
+    disp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="DISPLAY"{print substr($0,9); exit}' || true)"
+    wdisp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="WAYLAND_DISPLAY"{print substr($0,17); exit}' || true)"
+    xauth="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XAUTHORITY"{print substr($0,12); exit}' || true)"
+    desk="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XDG_CURRENT_DESKTOP"{print substr($0,21); exit}' || true)"
+    stype="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XDG_SESSION_TYPE"{print substr($0,18); exit}' || true)"
   fi
-  disp="${disp:-:0}"
+  disp="${disp:-${DISPLAY:-:0}}"
   if [[ -z "$xauth" && -f "$target_home/.Xauthority" ]]; then
     xauth="$target_home/.Xauthority"
   fi
 
-  local env_args=("HOME=$target_home" "DISPLAY=$disp" "XDG_RUNTIME_DIR=$runtime_dir" "DBUS_SESSION_BUS_ADDRESS=$bus_addr")
-  if [[ -f "$xauth" ]]; then
+  local env_args=(
+    "HOME=$target_home"
+    "PATH=/usr/local/bin:/usr/bin:/bin"
+    "DISPLAY=$disp"
+    "XDG_RUNTIME_DIR=$runtime_dir"
+    "DBUS_SESSION_BUS_ADDRESS=$bus_addr"
+  )
+  if [[ -n "$xauth" && -f "$xauth" ]]; then
     env_args+=("XAUTHORITY=$xauth")
   fi
   if [[ -n "$wdisp" ]]; then
     env_args+=("WAYLAND_DISPLAY=$wdisp")
   fi
+  if [[ -n "$desk" ]]; then
+    env_args+=("XDG_CURRENT_DESKTOP=$desk")
+  fi
+  if [[ -n "$stype" ]]; then
+    env_args+=("XDG_SESSION_TYPE=$stype")
+  fi
 
   info "Đang khởi chạy biểu tượng HP (hp-systray) cho tài khoản $target_user..."
-  sudo -u "$target_user" -H env "${env_args[@]}" setsid hp-systray </dev/null >/dev/null 2>&1 &
+  rm -f "$tray_log" 2>/dev/null || true
+  touch "$tray_log" 2>/dev/null || true
+  chown "$target_user:$target_group" "$tray_log" 2>/dev/null || true
+  sudo -u "$target_user" -H env "${env_args[@]}" setsid hp-systray </dev/null >>"$tray_log" 2>&1 &
+  sleep 1
+
+  if pgrep -u "$target_user" -f '[h]p-systray' >/dev/null 2>&1; then
+    info "hp-systray đã khởi chạy (log: $tray_log)."
+  else
+    warn "hp-systray không duy trì chạy nền. Xem log: $tray_log"
+    tail -n 10 "$tray_log" >&2 2>/dev/null || true
+  fi
 }
 
 install_vendor_driver() {
@@ -261,18 +334,44 @@ find_existing_queue() {
       printf '%s\n' "$q"
       return 0
     fi
-  done < <(lpstat -p 2>/dev/null | awk '$1 == "printer" {print $2}' || true)
+  done < <(LC_ALL=C lpstat -p 2>/dev/null | awk '$1 == "printer" {print $2}' || true)
   return 1
 }
 
 queue_state() {
   local q="$1" line
-  line="$(lpstat -p "$q" 2>/dev/null | head -n1 || true)"
+  line="$(LC_ALL=C lpstat -p "$q" 2>/dev/null | head -n1 || true)"
   if [[ "$line" =~ is[[:space:]]+([^.]*) ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   else
     printf '%s' "đã tồn tại"
   fi
+}
+
+finalize_avahi() {
+  AVAHI_FINALIZED=1
+  [[ -f "$AVAHI_CONF" ]] || return 0
+
+  local dnssd_queues=() q uri
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^device[[:space:]]+for[[:space:]]+([^:]+):[[:space:]]+(dnssd://.*)$ ]]; then
+      q="${BASH_REMATCH[1]}"
+      uri="${BASH_REMATCH[2]}"
+      dnssd_queues+=("$q")
+    fi
+  done < <(LC_ALL=C lpstat -v 2>/dev/null || true)
+
+  if (( ${#dnssd_queues[@]} > 0 )); then
+    local IFS=', '
+    warn "Giữ nguyên enable-dbus=yes vì còn hàng đợi đang dùng dnssd://: ${dnssd_queues[*]}"
+    warn "Nếu muốn ẩn máy in tự động trong WPS Office, hãy cập nhật các hàng đợi trên sang IPP trực tiếp (ipp://IP:631/printers/...)."
+    return 0
+  fi
+
+  set_avahi_dbus "no"
+  systemctl restart avahi-daemon cups >/dev/null 2>&1 || true
+  sleep 1
+  info "Đã tắt Avahi D-Bus (enable-dbus=no) để ẩn danh sách máy in tự động trên WPS Office / ứng dụng khác."
 }
 
 REPLY_TTY=""
@@ -313,7 +412,7 @@ cat > "$IPP_TEST" <<'EOF'
 }
 EOF
 
-# Phân tích lpinfo -v + TXT record từ avahi-browse + fallback ipptool để lấy Model / IP / Vị trí / Tính năng
+# Phân tích lpinfo -v + TXT record từ avahi-browse + fallback ipptool để lấy Model / IP / Vị trí / Tính năng / Direct IPP URI
 python3 - "$LPINFO_V" "$AVAHI_IPP" "$AVAHI_IPPS" "$IPP_TEST" "$TMP_DIR/usable.tsv" "$TMP_DIR/excluded.tsv" <<'PY'
 import re
 import shutil
@@ -363,6 +462,12 @@ def parse_txt(txt_raw: str) -> dict:
             if k and v and k not in txt:
                 txt[k] = v
     return txt
+
+def is_routable_ip(ip: str) -> bool:
+    if not ip:
+        return False
+    low = ip.lower()
+    return not (low.startswith('127.') or low == '::1' or low.startswith('fe80:') or low.startswith('169.254.'))
 
 def addr_score(proto: str, ip: str) -> tuple:
     is_v4 = 1 if proto == 'IPv4' else 0
@@ -472,7 +577,10 @@ def build_ipp_url(svc_type: str, host_or_ip: str, port: str, rp: str) -> str:
     host_fmt = f'[{host_or_ip}]' if ':' in host_or_ip and not host_or_ip.startswith('[') else host_or_ip
     port_fmt = port or '631'
     rp_clean = rp.lstrip('/')
-    return f'{scheme}://{host_fmt}:{port_fmt}/{rp_clean}' if rp_clean else f'{scheme}://{host_fmt}:{port_fmt}'
+    if not rp_clean:
+        return ''
+    rp_enc = urllib.parse.quote(rp_clean, safe='/')
+    return f'{scheme}://{host_fmt}:{port_fmt}/{rp_enc}'
 
 def build_feature_list(color_val: str, duplex_val: str) -> list:
     feats = []
@@ -513,6 +621,7 @@ for line in raw_lines:
     info_col = ''
     extra_parts = []
     share_host = ''
+    direct_uri = ''
 
     if uri.startswith('dnssd://'):
         kind = 'DNS-SD'
@@ -535,6 +644,11 @@ for line in raw_lines:
         rp = txt.get('rp', '')
         location = txt.get('note', '')
 
+        # Ưu tiên IPv4/IP định tuyến được để tránh lệ thuộc Avahi D-Bus sau khi cài
+        target_for_ipp = ip_addr if is_routable_ip(ip_addr) else hostname
+        if target_for_ipp and rp:
+            direct_uri = build_ipp_url(rec['type'] if rec else svc_type, target_for_ipp, port, rp)
+
         model_raw = txt.get('ty', '')
         if not model_raw:
             model_raw = txt.get('product', '').strip('()')
@@ -552,10 +666,8 @@ for line in raw_lines:
         duplex_flag = 'true' if txt.get('duplex', '').upper() == 'T' else ''
 
         # Fallback ipptool chỉ khi Avahi TXT thiếu model (hoặc ghi Local Raw Printer)
-        target_addr = ip_addr or hostname
-        if (not model_raw or model_raw.lower() in GENERIC_MODELS) and target_addr and rp:
-            probe_url = build_ipp_url(svc_type, target_addr, port, rp)
-            attrs = query_ipp_attrs(probe_url)
+        if (not model_raw or model_raw.lower() in GENERIC_MODELS) and direct_uri:
+            attrs = query_ipp_attrs(direct_uri)
             if attrs:
                 cand_model = attrs.get('printer-make-and-model', '')
                 if cand_model and cand_model.lower() not in GENERIC_MODELS:
@@ -587,7 +699,7 @@ for line in raw_lines:
         if location:
             extra_parts.append(f'Vị trí: {location}')
         if rp.startswith('printers/'):
-            share_url = f'http://{ip_addr or hostname}:{port or "631"}/{rp}' if (ip_addr or hostname) else rp
+            share_url = f'http://{target_for_ipp}:{port or "631"}/{rp}' if target_for_ipp else rp
             extra_parts.append(f'Share: {share_url}')
         elif txt.get('adminurl'):
             extra_parts.append(f'Web: {txt["adminurl"]}')
@@ -656,6 +768,7 @@ for line in raw_lines:
         clean_cell(info_col),
         clean_cell(' | '.join(extra_parts)),
         clean_cell(share_host),
+        clean_cell(direct_uri),
     )
 
     check_blob = f'{display} {uri} {model_raw} {" ".join(extra_parts)}'
@@ -684,12 +797,13 @@ if [[ ! -s "$TMP_DIR/usable.tsv" ]]; then
 fi
 
 # Dùng cut để không bị bash gộp các cột tab rỗng
-mapfile -t DISPLAYS < <(cut -f1 "$TMP_DIR/usable.tsv")
-mapfile -t URIS     < <(cut -f2 "$TMP_DIR/usable.tsv")
-mapfile -t KINDS    < <(cut -f3 "$TMP_DIR/usable.tsv")
-mapfile -t MODELS   < <(cut -f4 "$TMP_DIR/usable.tsv")
-mapfile -t INFOS    < <(cut -f5 "$TMP_DIR/usable.tsv")
-mapfile -t EXTRAS   < <(cut -f6 "$TMP_DIR/usable.tsv")
+mapfile -t DISPLAYS    < <(cut -f1 "$TMP_DIR/usable.tsv")
+mapfile -t URIS        < <(cut -f2 "$TMP_DIR/usable.tsv")
+mapfile -t KINDS       < <(cut -f3 "$TMP_DIR/usable.tsv")
+mapfile -t MODELS      < <(cut -f4 "$TMP_DIR/usable.tsv")
+mapfile -t INFOS       < <(cut -f5 "$TMP_DIR/usable.tsv")
+mapfile -t EXTRAS      < <(cut -f6 "$TMP_DIR/usable.tsv")
+mapfile -t DIRECT_URIS < <(cut -f8 "$TMP_DIR/usable.tsv")
 
 # Thu thập hãng, trạng thái cấu hình và in danh sách từng dòng dễ nhìn
 ROWS_TSV="$TMP_DIR/table_rows.tsv"
@@ -885,6 +999,8 @@ choose_driver() {
   return 1
 }
 
+INSTALLED_QUEUES=()
+
 for item in "${selection_array[@]}"; do
   [[ "$item" =~ ^[0-9]+$ ]] || { warn "Bỏ qua lựa chọn không hợp lệ: $item"; continue; }
   idx=$((item-1))
@@ -895,9 +1011,16 @@ for item in "${selection_array[@]}"; do
 
   display="${DISPLAYS[$idx]}"
   uri="${URIS[$idx]}"
+  direct_uri="${DIRECT_URIS[$idx]:-}"
   model_info="${MODELS[$idx]}"
   vendor="$(detect_vendor "$display $model_info $uri")"
   queue="$(make_queue_name "$display")"
+
+  # Ưu tiên IPP trực tiếp thay vì dnssd:// để không phụ thuộc Avahi D-Bus khi in
+  target_uri="$uri"
+  if [[ "$uri" == dnssd://* && -n "$direct_uri" ]]; then
+    target_uri="$direct_uri"
+  fi
 
   existing="$(find_existing_queue "$display" || true)"
   if [[ -n "$existing" ]]; then
@@ -921,33 +1044,46 @@ for item in "${selection_array[@]}"; do
   fi
 
   info "Đang thiết lập: $display${model_info:+ [Model: $model_info]} (Hãng: $vendor)"
+  if [[ "$target_uri" != "$uri" ]]; then
+    info "Dùng URI IPP trực tiếp: $target_uri (gợi ý gán IP tĩnh/DHCP reservation cho máy share nếu dùng DHCP)"
+  fi
+
   install_vendor_driver "$vendor"
   refresh_ppd_cache
 
-  if [[ "$vendor" == "HP" && "$uri" == dnssd://*/cups* ]]; then
-    info "Lưu ý: Hàng đợi này đang chia sẻ qua CUPS (dnssd://.../cups); HP Device Manager thường chỉ theo dõi mực/trạng thái với máy in gắn qua hp:/ (USB hoặc IP trực tiếp từ hp-setup)."
+  if [[ "$vendor" == "HP" && ( "$uri" == dnssd://*/cups* || "$target_uri" == ipp://*/printers/* || "$target_uri" == ipps://*/printers/* ) ]]; then
+    info "Lưu ý: Hàng đợi này đang chia sẻ qua CUPS; HP Device Manager thường chỉ theo dõi mực/trạng thái với máy in gắn qua hp:/ (USB hoặc IP trực tiếp từ hp-setup)."
   fi
 
   driver="$(choose_driver "$display" "$uri" "$model_info" "$vendor" || true)"
+  queue_ok=0
   if [[ -n "$driver" ]]; then
     info "Driver khớp model: $driver"
-    if ! lpadmin -p "$queue" -E -v "$uri" -m "$driver" >>"$LOG_FILE" 2>&1; then
+    if lpadmin -p "$queue" -E -v "$target_uri" -m "$driver" >>"$LOG_FILE" 2>&1; then
+      queue_ok=1
+    else
       warn "Không tạo/cập nhật được hàng đợi với driver đã chọn; thử IPP Everywhere."
-      driver=""
     fi
   fi
 
-  if [[ -z "$driver" ]]; then
-    if [[ "$uri" == dnssd://* || "$uri" == ipp://* || "$uri" == ipps://* ]]; then
+  if [[ "$queue_ok" -eq 0 ]]; then
+    if [[ "$target_uri" == dnssd://* || "$target_uri" == ipp://* || "$target_uri" == ipps://* ]]; then
       info "Không có PPD khớp model cục bộ; thử IPP Everywhere."
-      if ! lpadmin -p "$queue" -E -v "$uri" -m everywhere >>"$LOG_FILE" 2>&1; then
-        warn "IPP Everywhere không được thiết bị hỗ trợ; không tạo hàng đợi sai driver."
-        continue
+      if lpadmin -p "$queue" -E -v "$target_uri" -m everywhere >>"$LOG_FILE" 2>&1; then
+        queue_ok=1
+      elif [[ "$target_uri" != "$uri" ]]; then
+        warn "IPP Everywhere lỗi với $target_uri; thử lại với $uri."
+        if lpadmin -p "$queue" -E -v "$uri" -m everywhere >>"$LOG_FILE" 2>&1; then
+          queue_ok=1
+          target_uri="$uri"
+        fi
       fi
-    else
-      warn "Không tìm thấy driver phù hợp cho $display. Không tạo hàng đợi bằng driver đoán."
-      continue
     fi
+  fi
+
+  if [[ "$queue_ok" -eq 0 ]]; then
+    warn "Không tìm thấy driver phù hợp hoặc IPP Everywhere không hỗ trợ cho $display. Không tạo hàng đợi sai driver."
+    continue
   fi
 
   lpadmin -p "$queue" -D "$display" >>"$LOG_FILE" 2>&1 || true
@@ -959,12 +1095,26 @@ for item in "${selection_array[@]}"; do
   if lpoptions -p "$queue" -l 2>/dev/null | grep -qiE 'Duplex|sides'; then
     lpadmin -p "$queue" -o sides=two-sided-long-edge >>"$LOG_FILE" 2>&1 || true
   fi
+  INSTALLED_QUEUES+=("$queue")
   info "Đã cập nhật hàng đợi: $queue"
 done
+
+# Nếu chưa có máy in mặc định và vừa cài đúng 1 máy -> đặt mặc định để WPS không chọn nhầm
+if (( ${#INSTALLED_QUEUES[@]} == 1 )); then
+  if ! LC_ALL=C lpstat -d 2>/dev/null | grep -q '^system default destination:'; then
+    lpadmin -d "${INSTALLED_QUEUES[0]}" >>"$LOG_FILE" 2>&1 || true
+    info "Đã đặt máy in mặc định: ${INSTALLED_QUEUES[0]}"
+  fi
+fi
+
+# Tắt Avahi D-Bus nếu không còn hàng đợi dnssd:// nào (ẩn máy in rác trong WPS Office / Qt)
+finalize_avahi
 
 printf '\n============================================================\n'
 info "Hoàn tất. Các hàng đợi hiện có và lệnh in đang chờ được giữ nguyên."
 lpstat -p -d 2>/dev/null | tee -a "$LOG_FILE" || true
 lpstat -v 2>/dev/null | tee -a "$LOG_FILE" || true
+printf '\nDanh sách đích in ứng dụng nhìn thấy (lpstat -e):\n'
+lpstat -e 2>/dev/null | tee -a "$LOG_FILE" || true
 printf 'Log: %s\n' "$LOG_FILE"
 printf '============================================================\n'
