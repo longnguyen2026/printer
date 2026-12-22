@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Linux Print Tools v2.2.0 - cập nhật 22/12/2026
-# Detect USB / DNS-SD / IPP printers, show real printer info (model/IP/location/features),
-# exclude receipt/POS devices, auto-install vendor drivers (+ hplip-gui & hp-systray for HP)
-# on Kubuntu/Linux Mint, and lock cups-browsed.
+# Linux Print Tools v2.2.1 - cập nhật 22/12/2026
+# Detect USB / DNS-SD / IPP printers, display clean multi-line colored cards
+# (bold green share name, white details), exclude receipt/POS devices,
+# auto-install vendor drivers (+ hplip-gui & hp-systray for HP) on Kubuntu/Linux Mint,
+# and lock cups-browsed.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="2.2.0"
+VERSION="2.2.1"
 LOG_FILE="/var/log/linux-print-tools.log"
 TMP_DIR="$(mktemp -d)"
 PPD_CACHE="$TMP_DIR/ppds.txt"
@@ -690,7 +691,7 @@ mapfile -t MODELS   < <(cut -f4 "$TMP_DIR/usable.tsv")
 mapfile -t INFOS    < <(cut -f5 "$TMP_DIR/usable.tsv")
 mapfile -t EXTRAS   < <(cut -f6 "$TMP_DIR/usable.tsv")
 
-# Thu thập hãng, trạng thái cấu hình và in bảng căn chỉnh chuẩn UTF-8
+# Thu thập hãng, trạng thái cấu hình và in danh sách từng dòng dễ nhìn
 ROWS_TSV="$TMP_DIR/table_rows.tsv"
 : > "$ROWS_TSV"
 for i in "${!DISPLAYS[@]}"; do
@@ -711,28 +712,17 @@ printf '\nMáy in phát hiện được:\n'
 python3 - "$ROWS_TSV" <<'PY'
 import shutil, sys, unicodedata
 
+RESET = '\033[0m'
+GREEN = '\033[0;32m'
+GREEN_BOLD = '\033[1;32m'
+WHITE = '\033[0;97m'
+
 def dwidth(s: str) -> int:
     s = unicodedata.normalize('NFC', s)
     return sum(2 if unicodedata.east_asian_width(c) in ('F', 'W') else 1 for c in s if not unicodedata.combining(c))
 
 def pad(s: str, width: int) -> str:
     return s + ' ' * max(0, width - dwidth(s))
-
-def truncate(s: str, width: int) -> tuple:
-    if dwidth(s) <= width:
-        return s, False
-    if width <= 3:
-        return s[:width], True
-    out = []
-    w = 0
-    limit = width - 2
-    for c in unicodedata.normalize('NFC', s):
-        cw = 0 if unicodedata.combining(c) else (2 if unicodedata.east_asian_width(c) in ('F', 'W') else 1)
-        if w + cw > limit:
-            break
-        out.append(c)
-        w += cw
-    return ''.join(out) + '..', True
 
 rows = []
 with open(sys.argv[1], 'r', encoding='utf-8', errors='replace') as fh:
@@ -741,49 +731,58 @@ with open(sys.argv[1], 'r', encoding='utf-8', errors='replace') as fh:
         if len(cols) >= 8:
             rows.append(cols)
 
-headers = ['STT', 'Tên máy / Share', 'Thông tin máy in (Model · IP · Tính năng)', 'Nguồn | Hãng', 'Trạng thái']
-term_w = max(90, shutil.get_terminal_size(fallback=(132, 24)).columns)
+term_w = max(72, shutil.get_terminal_size(fallback=(120, 24)).columns)
+sep_w = min(90, term_w)
+sep = f'{WHITE}{"-" * sep_w}{RESET}'
 
-w_stt = max(3, max(dwidth(r[0]) for r in rows))
-w_src = max(dwidth(headers[3]), max(dwidth(r[3]) for r in rows))
-w_sta = max(dwidth(headers[4]), max(dwidth(r[4]) for r in rows))
+max_idx_w = max(dwidth(r[0]) for r in rows)
+indent = ' ' * (max_idx_w + 2)
 
-sep_overhead = 3 * (len(headers) - 1)
-avail = max(44, term_w - (w_stt + w_src + w_sta + sep_overhead))
-max_name_need = max(dwidth(headers[1]), max(dwidth(r[1]) for r in rows))
-max_info_need = max(dwidth(headers[2]), max(dwidth(r[2]) for r in rows))
+print(sep)
+for pos, (idx, name, info_col, src, status, queue_name, extra, _vendor) in enumerate(rows):
+    if pos > 0:
+        print(sep)
 
-if max_name_need + max_info_need <= avail:
-    w_name = max_name_need
-    w_info = max_info_need
-else:
-    w_name = min(max_name_need, max(22, int(avail * 0.46)))
-    w_info = min(max_info_need, max(22, avail - w_name))
-    if w_name + w_info < avail:
-        w_name = min(max_name_need, avail - w_info)
+    # Tên máy đang share: màu xanh lá cây, in đậm phần STT, tên máy in và tên máy share
+    if ' @ ' in name:
+        p_name, host_name = name.split(' @ ', 1)
+        colored_name = f'{GREEN_BOLD}{p_name}{GREEN} @ {GREEN_BOLD}{host_name}{RESET}'
+    else:
+        colored_name = f'{GREEN_BOLD}{name}{RESET}'
 
-def sep_line():
-    return '-+-'.join(['-' * w_stt, '-' * w_name, '-' * w_info, '-' * w_src, '-' * w_sta])
+    tags_plain = f'[{src}]  [{status}]'
+    tags_colored = f'{WHITE}{tags_plain}{RESET}'
+    head_plain = f'{idx:>{max_idx_w}}) {name}'
+    head_colored = f'{GREEN_BOLD}{idx:>{max_idx_w}}){RESET} {colored_name}'
 
-print(f' {pad(headers[0], w_stt)} | {pad(headers[1], w_name)} | {pad(headers[2], w_info)} | {pad(headers[3], w_src)} | {pad(headers[4], w_sta)}')
-print(f'-{sep_line()}-')
-
-for idx, name, info_col, src, status, queue_name, extra, _vendor in rows:
-    t_name, name_cut = truncate(name, w_name)
-    t_info, info_cut = truncate(info_col, w_info)
-    print(f' {idx:>{w_stt}} | {pad(t_name, w_name)} | {pad(t_info, w_info)} | {pad(src, w_src)} | {pad(status, w_sta)}')
-
-    notes = []
-    if name_cut:
-        notes.append(f'Tên đầy đủ: {name}')
-    if info_cut:
-        notes.append(f'Chi tiết: {info_col}')
-    if queue_name:
-        notes.append(f'Hàng đợi: {queue_name}')
+    extra_items = []
     if extra:
-        notes.append(extra)
-    if notes:
-        print(f' {" " * w_stt}   └─ {" | ".join(notes)}')
+        for part in extra.split(' | '):
+            part = part.strip()
+            if not part:
+                continue
+            if ':' in part:
+                k, v = part.split(':', 1)
+                extra_items.append((k.strip(), v.strip()))
+            else:
+                extra_items.append(('Ghi chú', part))
+
+    detail_lines = [('Thông tin', info_col)]
+    detail_lines.extend(extra_items)
+    if queue_name:
+        detail_lines.append(('Hàng đợi', queue_name))
+
+    if dwidth(head_plain) + 2 + dwidth(tags_plain) <= term_w:
+        print(f'{head_colored}  {tags_colored}')
+    else:
+        print(head_colored)
+        detail_lines.append(('Trạng thái', f'{src} · {status}'))
+
+    label_w = max(dwidth(k) for k, _ in detail_lines)
+    for label, val in detail_lines:
+        print(f'{indent}{WHITE}{pad(label, label_w)} : {val}{RESET}')
+
+print(sep)
 PY
 printf '\n'
 
