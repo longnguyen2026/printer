@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Linux Print Tools v2.3.0 - cập nhật 22/12/2026
+# Linux Print Tools v2.3.1 - cập nhật 22/12/2026
 # Detect USB / DNS-SD / IPP printers, display clean multi-line colored cards
 # (bold green share name, white details), exclude receipt/POS devices,
-# auto-install vendor drivers (+ hplip-gui & improved hp-systray for HP),
-# prefer direct IPP URI over dnssd://, set default queue if none exists,
-# lock cups-browsed, and turn off Avahi D-Bus when safe to hide temporary
-# printers in WPS Office / Qt / GTK print dialogs.
+# auto-install vendor drivers (+ hplip-gui for HP, run hp-systray only when
+# an hp:/ or hpfax:/ queue exists), prefer direct IPP URI over dnssd://,
+# set default queue if none exists, lock cups-browsed, and turn off Avahi D-Bus
+# with progress output & timeouts when safe to hide temporary printers in WPS/Qt/GTK.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="2.3.0"
+VERSION="2.3.1"
 LOG_FILE="/var/log/linux-print-tools.log"
 TMP_DIR="$(mktemp -d)"
 PPD_CACHE="$TMP_DIR/ppds.txt"
@@ -69,7 +69,8 @@ cleanup() {
   trap - EXIT
   if [[ "$AVAHI_FINALIZED" -eq 0 && "$AVAHI_TOUCHED" -eq 1 && "$PREV_AVAHI_DBUS" == "no" ]]; then
     set_avahi_dbus "no" >/dev/null 2>&1 || true
-    systemctl restart avahi-daemon cups >/dev/null 2>&1 || true
+    timeout 15 systemctl restart avahi-daemon >/dev/null 2>&1 || true
+    timeout 15 systemctl restart cups >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_DIR"
   exit "$rc"
@@ -156,7 +157,8 @@ fi
 
 systemctl enable --now cups >/dev/null 2>&1 || true
 systemctl enable --now avahi-daemon >/dev/null 2>&1 || true
-systemctl restart avahi-daemon cups >/dev/null 2>&1 || true
+timeout 15 systemctl restart avahi-daemon >/dev/null 2>&1 || warn "Khởi động lại avahi-daemon chậm hoặc gặp lỗi."
+timeout 15 systemctl restart cups >/dev/null 2>&1 || warn "Khởi động lại cups chậm hoặc gặp lỗi."
 sleep 2
 
 decode_uri() {
@@ -195,7 +197,18 @@ detect_vendor() {
   fi
 }
 
+has_hp_backend_queue() {
+  local out
+  out="$(LC_ALL=C lpstat -v 2>/dev/null || true)"
+  grep -qE '^device[[:space:]]+for[[:space:]]+[^:]+:[[:space:]]+(hp|hpfax):/' <<< "$out"
+}
+
 start_hp_systray() {
+  if ! has_hp_backend_queue; then
+    info "Bỏ qua khởi chạy hp-systray vì chưa có hàng đợi dùng backend hp:/ hoặc hpfax:/ (gói hplip-gui đã cài sẵn cho máy thêm qua hp-setup)."
+    return 0
+  fi
+
   local target_user="${SUDO_USER:-}"
   if [[ -z "$target_user" || "$target_user" == "root" ]]; then
     info "Chạy 'hp-systray &' bằng tài khoản desktop thường để hiện biểu tượng HP."
@@ -279,7 +292,6 @@ install_vendor_driver() {
   case "$vendor" in
     HP)
       install_apt_pkgs hplip hplip-data hplip-gui printer-driver-hpcups printer-driver-hpijs printer-driver-postscript-hp || true
-      start_hp_systray
       ;;
     BROTHER)
       install_apt_pkgs printer-driver-brlaser printer-driver-ptouch printer-driver-gutenprint foomatic-db-compressed-ppds openprinting-ppds || true
@@ -352,12 +364,10 @@ finalize_avahi() {
   AVAHI_FINALIZED=1
   [[ -f "$AVAHI_CONF" ]] || return 0
 
-  local dnssd_queues=() q uri
+  local dnssd_queues=()
   while IFS= read -r line; do
-    if [[ "$line" =~ ^device[[:space:]]+for[[:space:]]+([^:]+):[[:space:]]+(dnssd://.*)$ ]]; then
-      q="${BASH_REMATCH[1]}"
-      uri="${BASH_REMATCH[2]}"
-      dnssd_queues+=("$q")
+    if [[ "$line" =~ ^device[[:space:]]+for[[:space:]]+([^:]+):[[:space:]]+dnssd:// ]]; then
+      dnssd_queues+=("${BASH_REMATCH[1]}")
     fi
   done < <(LC_ALL=C lpstat -v 2>/dev/null || true)
 
@@ -368,10 +378,11 @@ finalize_avahi() {
     return 0
   fi
 
+  info "Đang tắt Avahi D-Bus (enable-dbus=no) và khởi động lại dịch vụ in..."
   set_avahi_dbus "no"
-  systemctl restart avahi-daemon cups >/dev/null 2>&1 || true
-  sleep 1
-  info "Đã tắt Avahi D-Bus (enable-dbus=no) để ẩn danh sách máy in tự động trên WPS Office / ứng dụng khác."
+  timeout 15 systemctl restart avahi-daemon >/dev/null 2>&1 || warn "Khởi động lại avahi-daemon chậm hoặc gặp lỗi."
+  timeout 15 systemctl restart cups >/dev/null 2>&1 || warn "Khởi động lại cups chậm hoặc gặp lỗi."
+  info "Đã tắt Avahi D-Bus để ẩn danh sách máy in tự động trên WPS Office / ứng dụng khác."
 }
 
 REPLY_TTY=""
@@ -570,17 +581,19 @@ def decode_dnssd_name(uri: str) -> tuple:
             break
     return display, svc_type, uuid
 
+def fmt_host(host_or_ip: str) -> str:
+    return f'[{host_or_ip}]' if ':' in host_or_ip and not host_or_ip.startswith('[') else host_or_ip
+
 def build_ipp_url(svc_type: str, host_or_ip: str, port: str, rp: str) -> str:
     if not host_or_ip:
         return ''
     scheme = 'ipps' if svc_type == '_ipps._tcp' else 'ipp'
-    host_fmt = f'[{host_or_ip}]' if ':' in host_or_ip and not host_or_ip.startswith('[') else host_or_ip
     port_fmt = port or '631'
     rp_clean = rp.lstrip('/')
     if not rp_clean:
         return ''
     rp_enc = urllib.parse.quote(rp_clean, safe='/')
-    return f'{scheme}://{host_fmt}:{port_fmt}/{rp_enc}'
+    return f'{scheme}://{fmt_host(host_or_ip)}:{port_fmt}/{rp_enc}'
 
 def build_feature_list(color_val: str, duplex_val: str) -> list:
     feats = []
@@ -699,7 +712,7 @@ for line in raw_lines:
         if location:
             extra_parts.append(f'Vị trí: {location}')
         if rp.startswith('printers/'):
-            share_url = f'http://{target_for_ipp}:{port or "631"}/{rp}' if target_for_ipp else rp
+            share_url = f'http://{fmt_host(target_for_ipp)}:{port or "631"}/{rp}' if target_for_ipp else rp
             extra_parts.append(f'Share: {share_url}')
         elif txt.get('adminurl'):
             extra_parts.append(f'Web: {txt["adminurl"]}')
@@ -1000,6 +1013,7 @@ choose_driver() {
 }
 
 INSTALLED_QUEUES=()
+HP_TOUCHED=0
 
 for item in "${selection_array[@]}"; do
   [[ "$item" =~ ^[0-9]+$ ]] || { warn "Bỏ qua lựa chọn không hợp lệ: $item"; continue; }
@@ -1049,11 +1063,10 @@ for item in "${selection_array[@]}"; do
   fi
 
   install_vendor_driver "$vendor"
-  refresh_ppd_cache
-
-  if [[ "$vendor" == "HP" && ( "$uri" == dnssd://*/cups* || "$target_uri" == ipp://*/printers/* || "$target_uri" == ipps://*/printers/* ) ]]; then
-    info "Lưu ý: Hàng đợi này đang chia sẻ qua CUPS; HP Device Manager thường chỉ theo dõi mực/trạng thái với máy in gắn qua hp:/ (USB hoặc IP trực tiếp từ hp-setup)."
+  if [[ "$vendor" == "HP" ]]; then
+    HP_TOUCHED=1
   fi
+  refresh_ppd_cache
 
   driver="$(choose_driver "$display" "$uri" "$model_info" "$vendor" || true)"
   queue_ok=0
@@ -1101,7 +1114,8 @@ done
 
 # Nếu chưa có máy in mặc định và vừa cài đúng 1 máy -> đặt mặc định để WPS không chọn nhầm
 if (( ${#INSTALLED_QUEUES[@]} == 1 )); then
-  if ! LC_ALL=C lpstat -d 2>/dev/null | grep -q '^system default destination:'; then
+  default_out="$(LC_ALL=C lpstat -d 2>/dev/null || true)"
+  if ! grep -q '^system default destination:' <<< "$default_out"; then
     lpadmin -d "${INSTALLED_QUEUES[0]}" >>"$LOG_FILE" 2>&1 || true
     info "Đã đặt máy in mặc định: ${INSTALLED_QUEUES[0]}"
   fi
@@ -1109,6 +1123,11 @@ fi
 
 # Tắt Avahi D-Bus nếu không còn hàng đợi dnssd:// nào (ẩn máy in rác trong WPS Office / Qt)
 finalize_avahi
+
+# Chỉ khởi chạy hp-systray sau khi CUPS đã ổn định và có hàng đợi hp:/ hoặc hpfax:/
+if [[ "$HP_TOUCHED" -eq 1 ]]; then
+  start_hp_systray
+fi
 
 printf '\n============================================================\n'
 info "Hoàn tất. Các hàng đợi hiện có và lệnh in đang chờ được giữ nguyên."
